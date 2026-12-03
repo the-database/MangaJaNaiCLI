@@ -43,7 +43,7 @@ png = "0.18"
 jpeg-encoder = "0.7.1"
 webp = "0.3.1"
 ravif = { version = "0.13.0", default-features = false, features = ["threading"] }
-jpegxl-rs = { version = "0.16.0", default-features = false, features = ["vendored"], optional = true }
+jpegxl-rs = { version = "0.17.0", default-features = false, features = ["vendored"], optional = true }
 # `mangajanai setup`: HTTPS downloads (ureq over rustls, as yosh's self-update), SHA-256 checks, the
 # 7z packs (sevenz-rust2, the decoder yosh-image already uses) and NVML for GPU detection.
 ureq = "3"

@@ -413,9 +413,10 @@ enum DevicePick {
 }
 
 /// The device `backend` runs on from what libaji `listed`, the one with `device_id` if not 0.
-/// libaji's own error is reported as it is. Only when CUDA lists no device at all without
-/// TensorRT does `nvml` (the GPUs NVML finds) say which GPUs need TensorRT: libaji v0.35.0's
-/// TensorRT library lists nothing without TensorRT's.
+/// libaji's own error is reported as it is. Without TensorRT, libaji (v0.35.1 on) lists the
+/// GPUs through its native kernels (`aji_cuda`), with their compute capability, so the ones that
+/// need TensorRT are filtered out here. Only when CUDA lists no device at all without TensorRT
+/// (an older libaji from `--aji-dir`) does `nvml` (the GPUs NVML finds) say which need it.
 fn pick_device(backend: Backend, listed: Result<Vec<Device>, String>, device_id: u64, rt: CudaRuntime, nvml: impl FnOnce() -> Vec<Device>) -> DevicePick {
     let listed = match listed {
         Ok(d) => d,

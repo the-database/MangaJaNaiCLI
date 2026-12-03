@@ -15,6 +15,18 @@ use std::time::{Duration, Instant};
 
 static HUMAN: OnceLock<Mutex<Human>> = OnceLock::new();
 
+/// Set when MangaJaNai GUI runs this program (`--settings`): hints then point at the GUI's
+/// Components instead of `mangajanai setup`.
+static GUI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_gui() {
+    GUI.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gui() -> bool {
+    GUI.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn line(s: &str) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{s}");
@@ -220,14 +232,20 @@ pub fn engine_ready(model: &str) {
     }
 }
 
-/// TensorRT-RTX failed and `instead` runs instead: at start (`model` None, for the whole run) or
-/// for one model (the others stay on TensorRT-RTX). `instead` is TensorRT, except under Auto at
-/// start, where it can be DirectML. The GUI shows it as a warning.
-pub fn backend_fallback(model: Option<&str>, why: &str, instead: &str) {
-    let msg = match model {
-        None => format!("TensorRT-RTX failed ({why}); using {instead} instead"),
-        Some(m) => format!("TensorRT-RTX failed for {m} ({why}); using {instead} for it"),
-    };
+/// Backend `failed` (TensorRT-RTX, or CUDA without TensorRT) and `instead` runs instead: at start
+/// (`model` None, for the whole run) or for one model (the others stay where they are). After
+/// TensorRT-RTX, `instead` is TensorRT, except under Auto at start, where it can be DirectML; after
+/// CUDA, DirectML (Auto on Windows). The GUI shows it as a warning.
+pub fn backend_fallback(failed: &str, model: Option<&str>, why: &str, instead: &str) {
+    fallback(&match model {
+        None => format!("{failed} failed ({why}); using {instead} instead"),
+        Some(m) => format!("{failed} failed for {m} ({why}); using {instead} for it"),
+    });
+}
+
+/// A `BACKEND_FALLBACK` line (`warning: ...` on the command line): `msg` says what failed and
+/// what runs instead.
+pub fn fallback(msg: &str) {
     match human() {
         Some(mut h) => h.say(&format!("warning: {msg}")),
         None => line(&format!("BACKEND_FALLBACK {msg}")),

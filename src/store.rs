@@ -100,6 +100,31 @@ pub fn runtime_dirs(aji_dir: &Path) -> Option<Vec<PathBuf>> {
     Some(dirs.into_iter().map(|s| if Path::new(s).is_absolute() { PathBuf::from(s) } else { aji_dir.join(s) }).collect())
 }
 
+/// The `aji-runtime.json` libaji in `aji_dir` reads: the file `AJI_RUNTIME_JSON` names when it's
+/// set (`env`; MangaJaNai GUI's AppImage sets it), else the one beside libaji.
+pub fn runtime_json(aji_dir: &Path, env: Option<std::ffi::OsString>) -> PathBuf {
+    env.filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| aji_dir.join("aji-runtime.json"))
+}
+
+/// The one pack folder `key` (`trt`, `trtrtx`) names in the `aji-runtime.json` libaji in `aji_dir`
+/// reads ([`runtime_json`]), if that folder exists.
+pub fn runtime_pack(aji_dir: &Path, key: &str) -> Option<PathBuf> {
+    runtime_pack_in(&runtime_json(aji_dir, std::env::var_os("AJI_RUNTIME_JSON")), key)
+}
+
+/// [`runtime_pack`] from the file `json`. A relative folder resolves against the file's own folder,
+/// as libaji resolves it (beside libaji, that's `aji_dir`).
+pub fn runtime_pack_in(json: &Path, key: &str) -> Option<PathBuf> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(json).ok()?).ok()?;
+    let s = match &v[key] {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Array(a) => a.iter().find_map(|x| x.as_str())?,
+        _ => return None,
+    };
+    let dir = if Path::new(s).is_absolute() { PathBuf::from(s) } else { json.parent()?.join(s) };
+    dir.is_dir().then_some(dir)
+}
+
 /// Before libaji loads from `aji_dir`: when a folder its `aji-runtime.json` names is missing, why,
 /// instead of a missing-runtime error later. Only the folders this copy uses count, so a GUI copy
 /// that keeps its runtime inside itself still runs while the shared store's drive is unplugged.
@@ -212,6 +237,36 @@ pub fn run(args: &[String], json: bool, to_default: bool, lines: bool) -> Result
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn runtime_packs_resolve_like_libaji() {
+        let root = std::env::temp_dir().join(format!("mangajanai-runtime-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (aji, data) = (root.join("inference"), root.join("data"));
+        for d in [aji.join("packs").join("trt"), data.join("packs").join("trt"), root.join("abs-trt")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // the default file beside libaji: relative to aji_dir, which is its folder
+        let beside = runtime_json(&aji, None);
+        assert_eq!(beside, aji.join("aji-runtime.json"));
+        assert_eq!(runtime_json(&aji, Some("".into())), beside, "an empty AJI_RUNTIME_JSON doesn't count");
+        std::fs::write(&beside, r#"{"trt": "packs/trt"}"#).unwrap();
+        assert_eq!(runtime_pack_in(&beside, "trt"), Some(aji.join("packs").join("trt")));
+        // a file AJI_RUNTIME_JSON names elsewhere: relative to that file's folder, not aji_dir
+        let named = data.join("aji-runtime.json");
+        assert_eq!(runtime_json(&aji, Some(named.clone().into_os_string())), named);
+        std::fs::write(&named, r#"{"trt": ["packs/trt"], "trtrtx": "missing"}"#).unwrap();
+        assert_eq!(runtime_pack_in(&named, "trt"), Some(data.join("packs").join("trt")));
+        assert_eq!(runtime_pack_in(&named, "trtrtx"), None, "a folder that isn't there");
+        // an absolute folder as it is
+        let abs = root.join("abs-trt");
+        std::fs::write(&named, serde_json::json!({ "trt": abs.to_string_lossy() }).to_string()).unwrap();
+        assert_eq!(runtime_pack_in(&named, "trt"), Some(abs));
+        // no file, or no such key
+        assert_eq!(runtime_pack_in(&root.join("none.json"), "trt"), None);
+        assert_eq!(runtime_pack_in(&beside, "trtrtx"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use super::*;
 
     fn temp(name: &str) -> PathBuf {

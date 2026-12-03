@@ -83,7 +83,9 @@ width =
 fit =
 
 [gpu]
-; auto, tensorrt, directml or tensorrt-rtx (directml and tensorrt-rtx: Windows only)
+; auto, cuda or directml (Windows only). cuda runs the built-in CUDA kernels, and TensorRT-RTX
+; or TensorRT engines for the models they can't run; tensorrt and tensorrt-rtx (Windows only)
+; are cuda with only those engines
 backend = auto
 ; first, all, or GPU numbers from `mangajanai devices`, like 0,1
 devices = first

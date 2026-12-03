@@ -30,10 +30,79 @@ pub fn trtrtx_default(major: i32, minor: i32) -> bool {
     matches!((major, minor), (7, 5) | (8, 6) | (8, 9)) || major >= 12
 }
 
+/// Whether TensorRT-RTX runs on a GPU of this compute capability at all. TensorRT-RTX 1.7
+/// supports exactly the GPUs it's the default on ([`trtrtx_default`]): not pre-Turing, nor the
+/// data-center and embedded parts (8.0, 8.7, 9.0, 10.0, 11.0).
+pub fn trtrtx_supported(major: i32, minor: i32) -> bool {
+    trtrtx_default(major, minor)
+}
+
 /// "TensorRT needs an NVIDIA GeForce RTX 20 / GTX 16 series or newer GPU (compute capability 7.5+)"
 pub fn trt_needs() -> String {
     let (major, minor) = TRT_MIN_COMPUTE;
     format!("TensorRT needs an NVIDIA GeForce RTX 20 / GTX 16 series or newer GPU (compute capability {major}.{minor}+)")
+}
+
+/// The oldest compute capability libaji's built-in CUDA kernels (`aji_cuda`) run on: Ampere (RTX
+/// 30 series). Without TensorRT, a GPU below it can't use the CUDA backend.
+pub const NATIVE_MIN_COMPUTE: (i32, i32) = (8, 0);
+
+/// What the CUDA backend can do on one GPU, from its compute capability (`None`: unknown), whether
+/// an engine runtime (TensorRT) is installed and whether libaji's built-in CUDA kernels are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaSupport {
+    /// Native kernels first, TensorRT engines for the models they can't run.
+    Full,
+    /// No TensorRT: native kernels only. A model they can't run fails to load.
+    NativeOnly,
+    /// Usable only with TensorRT, which isn't installed (RTX 20 / GTX 16 series, or no native
+    /// kernels beside libaji).
+    NeedsTensorRt,
+    /// Below [`TRT_MIN_COMPUTE`]: no CUDA backend at all.
+    TooOld,
+}
+
+impl CudaSupport {
+    pub fn usable(self) -> bool {
+        matches!(self, CudaSupport::Full | CudaSupport::NativeOnly)
+    }
+}
+
+/// The CUDA backend's minimum compute capability: [`TRT_MIN_COMPUTE`] with TensorRT installed,
+/// [`NATIVE_MIN_COMPUTE`] with only the native kernels, else none (unusable).
+pub fn cuda_min_compute(engines: bool, native: bool) -> Option<(i32, i32)> {
+    if engines {
+        Some(TRT_MIN_COMPUTE)
+    } else if native {
+        Some(NATIVE_MIN_COMPUTE)
+    } else {
+        None
+    }
+}
+
+/// [`CudaSupport`] for a GPU of compute capability `cc`. An unknown capability without TensorRT
+/// counts as needing it, as before the native kernels.
+pub fn cuda_support(cc: Option<(i32, i32)>, engines: bool, native: bool) -> CudaSupport {
+    match cc {
+        Some(c) if c < TRT_MIN_COMPUTE => CudaSupport::TooOld,
+        Some(c) => match cuda_min_compute(engines, native) {
+            Some(min) if c >= min => {
+                if engines {
+                    CudaSupport::Full
+                } else {
+                    CudaSupport::NativeOnly
+                }
+            }
+            _ => CudaSupport::NeedsTensorRt,
+        },
+        None if engines => CudaSupport::Full,
+        None => CudaSupport::NeedsTensorRt,
+    }
+}
+
+/// Whether the built-in CUDA kernels run on a GPU of this compute capability without TensorRT.
+pub fn native_capable(major: i32, minor: i32) -> bool {
+    (major, minor) >= NATIVE_MIN_COMPUTE
 }
 
 impl Gpu {
@@ -44,6 +113,10 @@ impl Gpu {
 
     pub fn trt_capable(&self) -> bool {
         trt_capable(self.major, self.minor)
+    }
+
+    pub fn native_capable(&self) -> bool {
+        native_capable(self.major, self.minor)
     }
 }
 

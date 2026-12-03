@@ -48,10 +48,10 @@ const RUNTIME_INDEX_SHA256_LINUX: &str = "d441210f7747b255f17483f7c8b921817ad3f9
 /// TensorRT-RTX: aji_trtrtx.dll + the TensorRT for RTX runtime, from the libaji release this
 /// program's archive bundles.
 const AJI_REPO: &str = "the-database/animejanai-inference";
-const AJI_VERSION: &str = "v0.33.0";
+const AJI_VERSION: &str = "v0.35.0";
 const TRTRTX_ASSET: &str = "aji-trtrtx-windows-x64.zip";
-const TRTRTX_SHA256: &str = "2071afc9565b8a111b8eee253b3023cabb29c98db2df7085137f6b9a3d57da45";
-const TRTRTX_BYTES: u64 = 119_095_724;
+const TRTRTX_SHA256: &str = "7e0c21920a9788e2cfa4bc114f5d7115ecffa6e8fe8274fdcdda6d6e6799e6c3";
+const TRTRTX_BYTES: u64 = 119_532_832;
 
 /// The default models, the same archives (and SHA-256s) MangaJaNai GUI installs.
 const MODELS_REPO: &str = "the-database/MangaJaNai";

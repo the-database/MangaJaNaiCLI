@@ -443,6 +443,7 @@ fn gui_model_info(flags: &Flags, model: &Path) -> i32 {
 
 /// `--settings appstate2.json`: the GUI's selected workflow, in the GUI's line protocol.
 fn gui_run(flags: Flags) -> i32 {
+    progress::set_gui();
     let path = flags.settings.clone().unwrap();
     let device = match gui_device_id(&flags) {
         Ok(d) => d,

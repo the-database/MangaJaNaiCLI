@@ -15,6 +15,18 @@ use std::time::{Duration, Instant};
 
 static HUMAN: OnceLock<Mutex<Human>> = OnceLock::new();
 
+/// Set when MangaJaNai GUI runs this program (`--settings`): hints then point at the GUI's
+/// Components instead of `mangajanai setup`.
+static GUI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_gui() {
+    GUI.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn gui() -> bool {
+    GUI.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn line(s: &str) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{s}");

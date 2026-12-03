@@ -198,13 +198,16 @@ impl Pick {
     }
 }
 
+/// TensorRT's main library, of the major libaji's TensorRT backend (`aji_trt`) is built against.
+pub const NVINFER_LIB: &str = if cfg!(windows) { "nvinfer_11.dll" } else { "libnvinfer.so.11" };
+
 /// Load libaji from `dir`. On Linux, first load the CUDA and TensorRT libraries `mangajanai setup`
 /// put beside it, by full path and globally: libaji_trt.so asks for them by soname, which then
 /// resolves to these without LD_LIBRARY_PATH or a system install. (Its engine builds run trtexec,
 /// which gets LD_LIBRARY_PATH from `trtexec()`.) A system TensorRT works as before.
 pub fn load_aji(dir: &Path) -> Result<Aji, String> {
     #[cfg(unix)]
-    for lib in ["libcudart.so.13", "libnvinfer.so.11", "libnvinfer_plugin.so.11", "libnvonnxparser.so.11"] {
+    for lib in ["libcudart.so.13", NVINFER_LIB, "libnvinfer_plugin.so.11", "libnvonnxparser.so.11"] {
         use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
         let path = dir.join(lib);
         if path.is_file() {
@@ -256,13 +259,14 @@ impl BackendChoice {
     }
 
     /// Whether this choice runs `backend` on `device`: Auto and CUDA take TensorRT-RTX only where
-    /// it's the default ([`nvml::trtrtx_default`]) or TensorRT isn't installed (`trt`), and go on
-    /// to TensorRT elsewhere without a word.
+    /// it's the default ([`nvml::trtrtx_default`]), or, when TensorRT isn't installed (`!trt`), on
+    /// any GPU TensorRT-RTX supports ([`nvml::trtrtx_supported`]); elsewhere they go on to TensorRT
+    /// without a word.
     pub fn runs_on(self, backend: Backend, device: &Device, trt: bool) -> bool {
-        !matches!(self, BackendChoice::Auto | BackendChoice::Cuda)
-            || backend != Backend::TensorRtRtx
-            || !trt
-            || device.compute_capability.is_some_and(|(major, minor)| nvml::trtrtx_default(major, minor))
+        if !matches!(self, BackendChoice::Auto | BackendChoice::Cuda) || backend != Backend::TensorRtRtx {
+            return true;
+        }
+        device.compute_capability.is_some_and(|(major, minor)| nvml::trtrtx_default(major, minor) || (!trt && nvml::trtrtx_supported(major, minor)))
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -311,13 +315,25 @@ impl CudaRuntime {
     }
 }
 
-/// Whether the TensorRT runtime is installed for libaji in `aji_dir`: `nvinfer` or `trtexec` in
-/// the pack folder `aji-runtime.json` names for it, else beside libaji. On Linux a system
-/// TensorRT's `trtexec` counts too (see [`trtexec`]).
+/// Whether the TensorRT runtime libaji's TensorRT backend loads is installed for libaji in
+/// `aji_dir`: [`NVINFER_LIB`] in the pack folder `aji-runtime.json` names for it, else beside
+/// libaji, else where the system loader finds it (a system TensorRT of that major; a `trtexec`
+/// alone, or another major's TensorRT, doesn't count).
 pub fn trt_installed(aji_dir: &Path) -> bool {
-    let dir = crate::store::runtime_pack(aji_dir, "trt").unwrap_or_else(|| aji_dir.to_path_buf());
-    let files: &[&str] = if cfg!(windows) { &["nvinfer_11.dll", "trtexec.exe"] } else { &["libnvinfer.so.11", "trtexec"] };
-    files.iter().any(|f| dir.join(f).is_file()) || trtexec(aji_dir).0.is_some()
+    let json = crate::store::runtime_json(aji_dir, std::env::var_os("AJI_RUNTIME_JSON"));
+    trt_installed_in(aji_dir, &json, system_nvinfer)
+}
+
+/// [`trt_installed`] with the `aji-runtime.json` path and the system loader's answer given.
+fn trt_installed_in(aji_dir: &Path, json: &Path, system: impl FnOnce() -> bool) -> bool {
+    let dir = crate::store::runtime_pack_in(json, "trt").unwrap_or_else(|| aji_dir.to_path_buf());
+    dir.join(NVINFER_LIB).is_file() || system()
+}
+
+/// Whether the system loader finds [`NVINFER_LIB`] (loaded and unloaded again).
+fn system_nvinfer() -> bool {
+    // SAFETY: NVIDIA's library; its initializers only set up its own state.
+    unsafe { libloading::Library::new(NVINFER_LIB) }.is_ok()
 }
 
 /// Whether libaji's built-in CUDA kernels are beside it (`aji_cuda.dll` / `libaji_cuda.so`).
@@ -366,7 +382,8 @@ fn unusable_reason(unusable: &[Device], rt: CudaRuntime) -> String {
     let (major, minor) = nvml::NATIVE_MIN_COMPUTE;
     let native = if rt.native { format!("the built-in CUDA kernels need compute {major}.{minor}+") } else { "the built-in CUDA kernels aren't beside libaji".into() };
     let verb = if needs.len() > 1 { "need" } else { "needs" };
-    format!("{} {verb} the TensorRT component (`mangajanai setup --tensorrt`); {native}", gpu_list(&needs, false))
+    let how = if progress::gui() { "install it from Components" } else { "`mangajanai setup --tensorrt`" };
+    format!("{} {verb} the TensorRT component ({how}); {native}", gpu_list(&needs, false))
 }
 
 /// Why CUDA (or TensorRT-RTX) can't run on the GPUs in `unusable`, none of which it runs on.
@@ -375,33 +392,95 @@ pub fn unusable_message(unusable: &[Device], rt: CudaRuntime) -> String {
     format!("{}. {instead}", unusable_reason(unusable, rt))
 }
 
-/// Without TensorRT, when libaji lists no CUDA device to judge (a libaji whose TensorRT library
-/// can't load without TensorRT's, or GPUs its native kernels don't list): the NVIDIA GPUs NVML
-/// finds that only need TensorRT, as devices for [`unusable_message`].
-fn nvml_needing_trt(rt: CudaRuntime) -> Vec<Device> {
-    if rt.trt {
-        return Vec::new();
-    }
+/// The NVIDIA GPUs NVML finds, as devices (ids are only positions) for the messages.
+fn nvml_devices() -> Vec<Device> {
     nvml::gpus()
         .into_iter()
         .enumerate()
         .map(|(i, g)| Device { id: i as u64, name: g.name, vram_bytes: 0, compute_capability: Some((g.major, g.minor)) })
-        .filter(|d| rt.support(d.compute_capability) == nvml::CudaSupport::NeedsTensorRt)
         .collect()
 }
 
-/// The note on a native-kernels-only GPU ([`nvml::CudaSupport::NativeOnly`]), said once a run.
-fn note_native_only(dml: bool) {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let rest = if dml { "run on DirectML" } else { "fail" };
-    progress::info(&format!("TensorRT isn't installed; models the built-in CUDA kernels can't run will {rest}. Install it with `mangajanai setup --tensorrt`."));
+/// What [`Upscaler::open`] does with one backend's device list.
+#[derive(Debug, PartialEq)]
+enum DevicePick {
+    /// Run on this device.
+    Device(Device),
+    /// Go on to the next backend. `err`: the error to report if none runs (None: keep the one
+    /// before); `unusable`: it lists GPUs, but not one it runs on (or not the one asked for);
+    /// `needs_trt`: why CUDA can't run here without TensorRT, for Auto's switch to DirectML.
+    Next { err: Option<String>, unusable: bool, needs_trt: Option<String> },
 }
 
-/// Added to a model's load error on a native-kernels-only GPU.
-const NATIVE_ONLY_HINT: &str = "TensorRT isn't installed, and the built-in CUDA kernels can't run this model. Install it with `mangajanai setup --tensorrt`.";
+/// The device `backend` runs on from what libaji `listed`, the one with `device_id` if not 0.
+/// libaji's own error is reported as it is. Only when CUDA lists no device at all without
+/// TensorRT does `nvml` (the GPUs NVML finds) say which GPUs need TensorRT: libaji v0.35.0's
+/// TensorRT library lists nothing without TensorRT's.
+fn pick_device(backend: Backend, listed: Result<Vec<Device>, String>, device_id: u64, rt: CudaRuntime, nvml: impl FnOnce() -> Vec<Device>) -> DevicePick {
+    let listed = match listed {
+        Ok(d) => d,
+        Err(e) => return DevicePick::Next { err: Some(format!("{}: {e}", backend.label())), unusable: false, needs_trt: None },
+    };
+    if listed.is_empty() {
+        if backend == Backend::TensorRt && !rt.trt {
+            let need: Vec<Device> = nvml().into_iter().filter(|d| rt.support(d.compute_capability) == nvml::CudaSupport::NeedsTensorRt).collect();
+            if !need.is_empty() {
+                return DevicePick::Next { err: Some(unusable_message(&need, rt)), unusable: false, needs_trt: Some(unusable_reason(&need, rt)) };
+            }
+        }
+        return DevicePick::Next { err: None, unusable: false, needs_trt: None };
+    }
+    let (devices, old) = split_devices(backend, listed, rt);
+    // The GPU asked for, or every GPU there, is one this backend can't run on: Auto goes on to
+    // DirectML, and CUDA on its own says why it can't run.
+    let chosen_old = old.iter().find(|d| device_id != 0 && d.id == device_id);
+    if chosen_old.is_some() || devices.is_empty() {
+        let unusable = chosen_old.map_or(&old[..], std::slice::from_ref);
+        let needs_trt = (backend == Backend::TensorRt && !needing_trt(unusable, rt).is_empty()).then(|| unusable_reason(unusable, rt));
+        return DevicePick::Next { err: Some(unusable_message(unusable, rt)), unusable: true, needs_trt };
+    }
+    DevicePick::Device(devices.iter().find(|d| d.id == device_id).unwrap_or(&devices[0]).clone())
+}
+
+/// For an upscaler on `backend` (chosen by `choice`) and a GPU of compute capability `cc`:
+/// whether it runs on the native kernels alone ([`nvml::CudaSupport::NativeOnly`]), and whether a
+/// model they can't run then goes to DirectML (Auto on Windows, `windows`).
+fn native_only_plan(choice: BackendChoice, backend: Backend, cc: Option<(i32, i32)>, rt: CudaRuntime, windows: bool) -> (bool, bool) {
+    let native_only = backend.is_cuda() && rt.support(cc) == nvml::CudaSupport::NativeOnly;
+    (native_only, native_only && windows && choice == BackendChoice::Auto)
+}
+
+/// How to get TensorRT, for the hints: the GUI's Components when MangaJaNai GUI runs this
+/// program (`gui`), else `mangajanai setup`.
+fn install_trt(gui: bool) -> &'static str {
+    if gui { "Install it from Components." } else { "Install it with `mangajanai setup --tensorrt`." }
+}
+
+/// The note on a native-kernels-only GPU ([`nvml::CudaSupport::NativeOnly`]).
+fn native_only_note(dml: bool, gui: bool) -> String {
+    let rest = if dml { "run on DirectML" } else { "fail" };
+    format!("TensorRT isn't installed; models the built-in CUDA kernels can't run will {rest}. {}", install_trt(gui))
+}
+
+/// [`native_only_note`], said once a run.
+fn note_native_only(dml: bool) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        progress::info(&native_only_note(dml, progress::gui()));
+    }
+}
+
+/// Added to a model's load error on a native-kernels-only GPU when they can't run it.
+fn native_only_hint(gui: bool) -> String {
+    format!("TensorRT isn't installed, and the built-in CUDA kernels can't run this model. {}", install_trt(gui))
+}
+
+/// libaji's load error for a model the native kernels can't run, on its CUDA backend without
+/// TensorRT (`aji_cuda`): "... the native kernels can't run this model ... has no TensorRT".
+/// Any other error (a file that can't be read, say) is the model's own.
+fn native_unsupported(err: &str) -> bool {
+    err.contains("the native kernels can't run this model") || err.contains("has no TensorRT")
+}
 
 /// A chain's model file: as given if it's a path that exists, else looked up by name in the models
 /// folders (the user's first, then the bundled ones). Exactly that file: no variant is swapped in.
@@ -500,39 +579,20 @@ impl Upscaler {
                 }
                 progress::backend_fallback("TensorRT-RTX", None, &err, "TensorRT");
             }
-            let listed = aji.devices(backend);
-            // Without TensorRT, a GPU only it would run on may not be listed at all: say so
-            if backend == Backend::TensorRt && !listed.as_ref().is_ok_and(|d| !d.is_empty()) {
-                let need = nvml_needing_trt(rt);
-                if !need.is_empty() {
-                    err = unusable_message(&need, rt);
-                    needs_trt = Some(unusable_reason(&need, rt));
-                    continue;
-                }
-            }
-            let (devices, old) = match listed {
-                Ok(d) => split_devices(backend, d, rt),
-                Err(e) => {
-                    err = format!("{}: {e}", backend.label());
+            let device = match pick_device(backend, aji.devices(backend), device_id, rt, nvml_devices) {
+                DevicePick::Device(d) => d,
+                DevicePick::Next { err: e, unusable, needs_trt: n } => {
+                    if let Some(e) = e {
+                        err = e;
+                    }
+                    too_old |= unusable;
+                    if n.is_some() {
+                        needs_trt = n;
+                    }
                     continue;
                 }
             };
-            // The GPU asked for, or every GPU there, is one this backend can't run on: Auto goes
-            // on to DirectML, and CUDA on its own says why it can't run.
-            let chosen_old = old.iter().find(|d| device_id != 0 && d.id == device_id);
-            if chosen_old.is_some() || (devices.is_empty() && !old.is_empty()) {
-                let unusable = chosen_old.map_or(&old[..], std::slice::from_ref);
-                err = unusable_message(unusable, rt);
-                too_old = true;
-                if backend == Backend::TensorRt && !needing_trt(unusable, rt).is_empty() {
-                    needs_trt = Some(unusable_reason(unusable, rt));
-                }
-                continue;
-            }
-            if devices.is_empty() {
-                continue;
-            }
-            let device = devices.iter().find(|d| d.id == device_id).unwrap_or(&devices[0]);
+            let device = &device;
             if !choice.runs_on(backend, device, rt.trt) {
                 continue;
             }
@@ -556,8 +616,8 @@ impl Upscaler {
                         trtexec_env: trtexec_env.clone(),
                         ctx: None,
                     });
-                    let native_only = backend.is_cuda() && !rt.trt && rt.native && rt.support(device.compute_capability) == nvml::CudaSupport::NativeOnly;
-                    let dml_fallback = (native_only && cfg!(windows) && choice == BackendChoice::Auto).then(|| Fallback {
+                    let (native_only, dml) = native_only_plan(choice, backend, device.compute_capability, rt, cfg!(windows));
+                    let dml_fallback = dml.then(|| Fallback {
                         backend: Backend::DirectMl,
                         aji: aji.clone(),
                         device_id: device.id,
@@ -681,9 +741,10 @@ impl Upscaler {
     }
 
     /// `path` failed to load with `e`. On TensorRT-RTX it's retried on TensorRT (unless it ran out
-    /// of GPU memory, see [`Upscaler::model`]). Where TensorRT isn't installed and the native
-    /// kernels can't run it ([`nvml::CudaSupport::NativeOnly`]), Auto on Windows runs it on
-    /// DirectML; otherwise the error says how to install TensorRT.
+    /// of GPU memory, see [`Upscaler::model`]). Where TensorRT isn't installed
+    /// ([`nvml::CudaSupport::NativeOnly`]) and libaji says the native kernels can't run it
+    /// ([`native_unsupported`]), Auto on Windows runs it on DirectML; otherwise the error says how
+    /// to install TensorRT. Any other error is reported as it is.
     fn load_fallback(&mut self, path: &Path, tile: Shape, even: bool, name: &str, mut e: String) -> Result<Model, String> {
         let oom = |e: &str| yosh_image::aji::is_out_of_memory(e);
         let mut on = self.backend;
@@ -695,11 +756,11 @@ impl Upscaler {
                 Err(err) => (e, on) = (err, Backend::TensorRt),
             }
         }
-        if !self.native_only || on != Backend::TensorRt || oom(&e) {
+        if !self.native_only || on != Backend::TensorRt || !native_unsupported(&e) {
             return Err(format!("{name}: {e}"));
         }
         let Some(fb) = self.dml_fallback.as_mut() else {
-            return Err(format!("{name}: {e}. {NATIVE_ONLY_HINT}"));
+            return Err(format!("{name}: {e}. {}", native_only_hint(progress::gui())));
         };
         progress::backend_fallback(backend_name(Backend::TensorRt), Some(name), &e, "DirectML");
         let ctx = fb.context()?;
@@ -1620,16 +1681,31 @@ mod tests {
         assert_eq!(backend_name(Backend::TensorRtRtx), "CUDA (TensorRT-RTX)");
         assert_eq!(backend_name(Backend::DirectMl), "DirectML");
 
-        // CUDA, like Auto, takes TensorRT-RTX where it's the default, or anywhere without TensorRT
+        // CUDA, like Auto, takes TensorRT-RTX where it's the default, with or without TensorRT
         let (a100, rtx3080) = (device(1, "", Some((8, 0))), device(2, "", Some((8, 6))));
         for choice in [BackendChoice::Cuda, BackendChoice::Auto] {
-            assert!(choice.runs_on(Backend::TensorRtRtx, &rtx3080, true));
-            assert!(!choice.runs_on(Backend::TensorRtRtx, &a100, true));
-            assert!(choice.runs_on(Backend::TensorRtRtx, &a100, false), "no TensorRT to prefer");
-            assert!(choice.runs_on(Backend::TensorRt, &a100, true) && choice.runs_on(Backend::TensorRt, &a100, false));
+            for trt in [true, false] {
+                assert!(choice.runs_on(Backend::TensorRtRtx, &rtx3080, trt));
+                assert!(!choice.runs_on(Backend::TensorRtRtx, &a100, trt));
+                assert!(choice.runs_on(Backend::TensorRt, &a100, trt));
+            }
         }
         // an explicit TensorRT-RTX runs wherever it lists
         assert!(BackendChoice::TensorRtRtx.runs_on(Backend::TensorRtRtx, &a100, true));
+    }
+
+    #[test]
+    fn without_tensorrt_auto_and_cuda_still_skip_gpus_tensorrt_rtx_does_not_support() {
+        // the data-center and embedded parts TensorRT-RTX doesn't run on, pre-Turing, and a device
+        // that reports no compute capability: never TensorRT-RTX under Auto or CUDA
+        for choice in [BackendChoice::Cuda, BackendChoice::Auto] {
+            for cc in [Some((8, 0)), Some((8, 7)), Some((9, 0)), Some((10, 0)), Some((11, 0)), Some((7, 0)), None] {
+                assert!(!choice.runs_on(Backend::TensorRtRtx, &device(1, "", cc), false), "{choice:?} {cc:?}");
+            }
+            for cc in [(7, 5), (8, 6), (8, 9), (12, 0)] {
+                assert!(choice.runs_on(Backend::TensorRtRtx, &device(1, "", Some(cc)), false), "{choice:?} {cc:?}");
+            }
+        }
     }
 
     #[test]
@@ -1696,15 +1772,114 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mangajanai-cuda-runtime-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (nvinfer, native) = if cfg!(windows) { ("nvinfer_11.dll", "aji_cuda.dll") } else { ("libnvinfer.so.11", "libaji_cuda.so") };
+        let native = if cfg!(windows) { "aji_cuda.dll" } else { "libaji_cuda.so" };
         assert!(!cuda_native_available(&dir));
         std::fs::write(dir.join(native), b"").unwrap();
         assert!(cuda_native_available(&dir));
-        // (on Linux a system TensorRT's trtexec would count too: only check the positive case)
-        std::fs::write(dir.join(nvinfer), b"").unwrap();
-        assert!(trt_installed(&dir));
-        assert_eq!(CudaRuntime::probe(&dir), FULL);
+        // the aji-runtime.json beside libaji, whatever AJI_RUNTIME_JSON says in this process, and
+        // no system TensorRT
+        let json = crate::store::runtime_json(&dir, None);
+        let installed = || trt_installed_in(&dir, &json, || false);
+        assert!(!installed(), "neither nvinfer nor a pack");
+        // trtexec alone isn't TensorRT
+        std::fs::write(dir.join(if cfg!(windows) { "trtexec.exe" } else { "trtexec" }), b"").unwrap();
+        assert!(!installed());
+        std::fs::write(dir.join(NVINFER_LIB), b"").unwrap();
+        assert!(installed());
+        // in the pack folder aji-runtime.json names (relative to the file's folder)
+        std::fs::remove_file(dir.join(NVINFER_LIB)).unwrap();
+        std::fs::create_dir_all(dir.join("trt-pack")).unwrap();
+        std::fs::write(&json, r#"{"trt": "trt-pack"}"#).unwrap();
+        assert!(!installed());
+        std::fs::write(dir.join("trt-pack").join(NVINFER_LIB), b"").unwrap();
+        assert!(installed());
+        // the system loader's answer counts when nothing is beside libaji
+        std::fs::remove_dir_all(dir.join("trt-pack")).unwrap();
+        assert!(!installed());
+        assert!(trt_installed_in(&dir, &json, || true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_picks_a_device_or_says_why_not() {
+        let nvml_none = Vec::new;
+        let (rtx2080, rtx3080, gtx1080) = (device(1, "RTX 2080", Some((7, 5))), device(2, "RTX 3080", Some((8, 6))), device(3, "GTX 1080", Some((6, 1))));
+        let next = |p: DevicePick| match p {
+            DevicePick::Next { err, unusable, needs_trt } => (err, unusable, needs_trt),
+            DevicePick::Device(d) => panic!("picked {}", d.name),
+        };
+
+        // libaji's own error stays its own, even where NVML would find a GPU that needs TensorRT
+        let (err, unusable, needs) = next(pick_device(Backend::TensorRt, Err("the TensorRT backend could not be loaded".into()), 0, NATIVE_ONLY, || vec![rtx2080.clone()]));
+        assert_eq!(err.as_deref(), Some("TensorRT: the TensorRT backend could not be loaded"));
+        assert!(!unusable && needs.is_none());
+
+        // nothing listed without TensorRT: NVML's GPUs that need it
+        let (err, unusable, needs) = next(pick_device(Backend::TensorRt, Ok(vec![]), 0, NATIVE_ONLY, || vec![rtx2080.clone(), rtx3080.clone()]));
+        assert!(err.unwrap().starts_with("RTX 2080 (compute 7.5) needs the TensorRT component"));
+        assert!(!unusable && needs.unwrap().starts_with("RTX 2080 (compute 7.5) needs"));
+        // ... but not with TensorRT, nor when NVML finds none that needs it
+        assert_eq!(next(pick_device(Backend::TensorRt, Ok(vec![]), 0, FULL, || vec![rtx2080.clone()])), (None, false, None));
+        assert_eq!(next(pick_device(Backend::TensorRt, Ok(vec![]), 0, NATIVE_ONLY, || vec![rtx3080.clone()])), (None, false, None));
+        assert_eq!(next(pick_device(Backend::TensorRt, Ok(vec![]), 0, NATIVE_ONLY, nvml_none)), (None, false, None));
+
+        // an RTX 2080 alone, without TensorRT: filtered out, and it's the one to blame
+        let (err, unusable, needs) = next(pick_device(Backend::TensorRt, Ok(vec![rtx2080.clone()]), 0, NATIVE_ONLY, nvml_none));
+        assert!(err.unwrap().contains("needs the TensorRT component") && unusable && needs.is_some());
+        // next to an RTX 3080 the 3080 runs, and the 2080 isn't blamed for anything
+        let both = || Ok(vec![rtx2080.clone(), rtx3080.clone()]);
+        assert_eq!(pick_device(Backend::TensorRt, both(), 0, NATIVE_ONLY, nvml_none), DevicePick::Device(rtx3080.clone()));
+        assert_eq!(pick_device(Backend::TensorRt, both(), 1, FULL, nvml_none), DevicePick::Device(rtx2080.clone()));
+        // ... unless the 2080 is the GPU asked for
+        let (err, unusable, needs) = next(pick_device(Backend::TensorRt, both(), 1, NATIVE_ONLY, nvml_none));
+        assert!(err.unwrap().starts_with("RTX 2080 (compute 7.5) needs") && unusable && needs.is_some());
+        // too old is too old: no "needs TensorRT" for Auto's switch to DirectML
+        let (err, unusable, needs) = next(pick_device(Backend::TensorRt, Ok(vec![gtx1080.clone()]), 0, NATIVE_ONLY, nvml_none));
+        assert!(err.unwrap().starts_with("TensorRT needs an NVIDIA GeForce RTX 20") && unusable && needs.is_none());
+        // TensorRT-RTX and DirectML: no TensorRT reasons
+        let (_, unusable, needs) = next(pick_device(Backend::TensorRtRtx, Ok(vec![gtx1080.clone()]), 0, NATIVE_ONLY, nvml_none));
+        assert!(unusable && needs.is_none());
+        assert_eq!(pick_device(Backend::DirectMl, Ok(vec![gtx1080.clone()]), 0, NATIVE_ONLY, nvml_none), DevicePick::Device(gtx1080));
+    }
+
+    #[test]
+    fn native_only_and_the_directml_fallback() {
+        let (sm86, sm75) = (Some((8, 6)), Some((7, 5)));
+        // native kernels alone: on TensorRT's library, and on TensorRT-RTX (its fallback is TensorRT's)
+        for backend in [Backend::TensorRt, Backend::TensorRtRtx] {
+            assert_eq!(native_only_plan(BackendChoice::Auto, backend, sm86, NATIVE_ONLY, true), (true, true));
+            assert_eq!(native_only_plan(BackendChoice::Auto, backend, sm86, NATIVE_ONLY, false), (true, false), "DirectML is Windows only");
+            for choice in [BackendChoice::Cuda, BackendChoice::TensorRt] {
+                assert_eq!(native_only_plan(choice, backend, sm86, NATIVE_ONLY, true), (true, false), "{choice:?}: only Auto switches");
+            }
+            // with TensorRT, or a GPU that wouldn't have been picked without it
+            assert_eq!(native_only_plan(BackendChoice::Auto, backend, sm86, FULL, true), (false, false));
+            assert_eq!(native_only_plan(BackendChoice::Auto, backend, sm75, NATIVE_ONLY, true), (false, false));
+        }
+        assert_eq!(native_only_plan(BackendChoice::Auto, Backend::DirectMl, None, NATIVE_ONLY, true), (false, false));
+    }
+
+    #[test]
+    fn only_the_native_kernels_refusal_falls_back() {
+        assert!(native_unsupported("2x_m.onnx: the native kernels can't run this model (op GridSample), and this backend (aji_cuda) has no TensorRT"));
+        assert!(native_unsupported("the native kernels can't run this model"));
+        assert!(native_unsupported("this backend (aji_cuda) has no TensorRT"));
+        for other in ["m.onnx: not a valid ONNX file", "out of GPU memory: needed 3 GB", "cannot open m.onnx"] {
+            assert!(!native_unsupported(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn hints_point_the_gui_at_components() {
+        for gui in [false, true] {
+            let (note, hint) = (native_only_note(false, gui), native_only_hint(gui));
+            for text in [&note, &hint] {
+                assert_eq!(text.contains("mangajanai setup --tensorrt"), !gui, "{text}");
+                assert_eq!(text.contains("Install it from Components."), gui, "{text}");
+            }
+        }
+        assert!(native_only_note(true, false).contains("will run on DirectML"));
+        assert!(native_only_note(false, false).contains("will fail"));
     }
 
     // ---- GPUs too old for TensorRT (compute capability below 7.5) ----------------------------

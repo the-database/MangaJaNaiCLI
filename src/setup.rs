@@ -207,7 +207,7 @@ pub fn install_dir() -> PathBuf {
 /// Whether setup has installed the runtime here (libaji alone ships with the program, so this looks
 /// for what setup adds, or for setup having left TensorRT out where the built-in CUDA kernels are).
 pub fn runtime_installed(dir: &Path) -> bool {
-    let probe: &[&str] = if cfg!(windows) { &["nvinfer_11.dll", "onnxruntime.dll"] } else { &["libnvinfer.so.11"] };
+    let probe: &[&str] = if cfg!(windows) { &[crate::upscaler::NVINFER_LIB, "onnxruntime.dll"] } else { &[crate::upscaler::NVINFER_LIB] };
     // store mode: libaji loads TensorRT from the pack store through aji-runtime.json
     probe.iter().any(|f| dir.join(f).is_file())
         || dir.join("aji-runtime.json").is_file()
@@ -589,15 +589,36 @@ fn remove_tensorrt(dir: &Path, state: &mut State) -> Vec<String> {
     removed
 }
 
+/// The TensorRT components setup installed here that leaving it out (`declined`) removes.
+fn tensorrt_removals(state: &State, declined: bool) -> Vec<String> {
+    if !declined {
+        return Vec::new();
+    }
+    state.components.keys().filter(|k| is_tensorrt_component(k)).cloned().collect()
+}
+
+/// List `removals` as the plan lists components ([`tensorrt_removals`], with `--check`).
+fn print_removals(removals: &[String]) {
+    for name in removals {
+        eprintln!("  {name:<32} {:<26} {:>8}  to remove (TensorRT not selected)", "", "");
+    }
+}
+
+/// What's left to do: the download, and with `--check` the TensorRT components still to remove.
+fn print_work_left(total: u64, removals: &[String]) {
+    eprintln!();
+    if total > 0 || removals.is_empty() {
+        eprintln!("To download: {}", mb(total));
+    }
+    if !removals.is_empty() {
+        eprintln!("To remove: {} TensorRT component(s), not selected", removals.len());
+    }
+}
+
 /// After the plan: remember the TensorRT choice and, with it left out, remove what setup installed
-/// of it (`--check`: only say what would go).
+/// of it. Nothing with `--check`, which lists the removals instead ([`tensorrt_removals`]).
 fn apply_tensorrt_choice(dir: &Path, state: &mut State, declined: bool, check: bool) -> Result<(), String> {
     if check {
-        if declined {
-            for name in state.components.keys().filter(|k| is_tensorrt_component(k)) {
-                eprintln!("  {name:<32} {:<26} {:>8}  to remove (TensorRT not selected)", "", "");
-            }
-        }
         return Ok(());
     }
     let mut changed = state.declined_tensorrt != declined;
@@ -654,14 +675,17 @@ pub fn run(opts: &Options) -> Result<i32, String> {
         eprintln!("  {:<32} {:<26} {:>8}  {}", c.name, c.version, mb(c.bytes), if todo { "to download" } else { "installed" });
         lines.say(format_args!("SETUP_PLAN {} {} {}", c.name, c.bytes, if todo { "download" } else { "installed" }));
     }
+    // with --check, TensorRT left out but still here (without --check it's gone already)
+    let removals = tensorrt_removals(&state, declined);
+    print_removals(&removals);
     lines.say(format_args!("SETUP_TOTAL {total}"));
     let todo: Vec<&Component> = wanted.iter().filter(|c| needed(c, &state)).collect();
-    if todo.is_empty() {
+    if todo.is_empty() && removals.is_empty() {
         eprintln!("\nEverything is installed.");
         lines.say(format_args!("SETUP_DONE"));
         return Ok(0);
     }
-    eprintln!("\nTo download: {}", mb(total));
+    print_work_left(total, &removals);
     if opts.check {
         return Ok(0);
     }
@@ -893,11 +917,13 @@ fn run_store(opts: &Options, dir: &Path, mode: &StoreMode) -> Result<i32, String
     })
     .map_err(|e| e.to_string())?;
     if opts.check {
-        if r.complete && private_todo.is_empty() {
+        let removals = tensorrt_removals(&state, declined);
+        print_removals(&removals);
+        if r.complete && private_todo.is_empty() && removals.is_empty() {
             eprintln!("\nEverything is installed.");
             lines.say(format_args!("SETUP_DONE"));
         } else {
-            eprintln!("\nTo download: {}", mb(total));
+            print_work_left(total, &removals);
         }
         return Ok(0);
     }
@@ -1280,9 +1306,11 @@ mod tests {
         state.components.insert("dml-runtime".into(), installed(&["onnxruntime.dll"]));
         state.components.insert("models-mangajanai".into(), installed(&[]));
 
-        // --check: nothing changes
+        // --check: nothing changes, and the removals are listed as work left
         apply_tensorrt_choice(&dir, &mut state, true, true).unwrap();
         assert!(!state.declined_tensorrt && state.components.len() == 5 && dir.join("nvinfer_11.dll").is_file());
+        assert_eq!(tensorrt_removals(&state, true), ["trt-rtx", "trt-runtime", "trt-sm86"]);
+        assert!(tensorrt_removals(&state, false).is_empty(), "selected: nothing to remove");
 
         apply_tensorrt_choice(&dir, &mut state, true, false).unwrap();
         assert!(state.declined_tensorrt);
@@ -1294,6 +1322,8 @@ mod tests {
             assert!(dir.join(kept).is_file(), "{kept}");
         }
         assert!(load_state(&dir).declined_tensorrt, "saved");
+
+        assert!(tensorrt_removals(&state, true).is_empty(), "removed: nothing left to do");
 
         // --tensorrt: remembered as selected again
         apply_tensorrt_choice(&dir, &mut state, false, false).unwrap();

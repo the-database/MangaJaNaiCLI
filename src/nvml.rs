@@ -30,6 +30,13 @@ pub fn trtrtx_default(major: i32, minor: i32) -> bool {
     matches!((major, minor), (7, 5) | (8, 6) | (8, 9)) || major >= 12
 }
 
+/// Whether TensorRT-RTX runs on a GPU of this compute capability at all. TensorRT-RTX 1.7
+/// supports exactly the GPUs it's the default on ([`trtrtx_default`]): not pre-Turing, nor the
+/// data-center and embedded parts (8.0, 8.7, 9.0, 10.0, 11.0).
+pub fn trtrtx_supported(major: i32, minor: i32) -> bool {
+    trtrtx_default(major, minor)
+}
+
 /// "TensorRT needs an NVIDIA GeForce RTX 20 / GTX 16 series or newer GPU (compute capability 7.5+)"
 pub fn trt_needs() -> String {
     let (major, minor) = TRT_MIN_COMPUTE;

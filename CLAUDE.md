@@ -76,11 +76,15 @@ It picks the components from the GPUs it finds through NVML (`src/nvml.rs`):
 - TensorRT-RTX, from the libaji release.
 - The models: the same archives MangaJaNai GUI installs.
 
-TensorRT (its runtime, the builder packs and TensorRT-RTX) is a component the user can leave out:
-`setup --no-tensorrt` records `declined_tensorrt` in `setup.json` (and removes it), `--tensorrt`
-clears it. Without it, `--backend cuda` (what `tensorrt` now means too) runs on libaji's built-in CUDA
-kernels alone on compute 8.0+ (`nvml::CudaSupport`, `upscaler::CudaRuntime`); compute 7.5 needs
-TensorRT (DirectML on Windows; on Linux setup refuses to leave it out).
+TensorRT (its runtime, the builder packs and TensorRT-RTX) is optional on compute 8.0+, where the
+default models all run on libaji's built-in CUDA kernels; it's only for custom models they can't run.
+`setup.rs`'s `Trt` decides: `--tensorrt` / `--no-tensorrt` (remembered in `setup.json` as
+`include_tensorrt` / `declined_tensorrt`, 0.10's key) win; with no choice made it's kept if setup
+installed it before, else installed only where no GPU is 8.0+ (RTX 20 / GTX 16 series only), and
+left out otherwise. `--no-tensorrt` removes it. Without it, `--backend cuda` (what `tensorrt` now
+means too) runs on the built-in kernels alone on compute 8.0+ (`nvml::CudaSupport`,
+`upscaler::CudaRuntime`); compute 7.5 needs TensorRT (DirectML on Windows; on Linux setup refuses to
+leave it out). Never call it recommended.
 
 To change a TensorRT/ORT/DirectML version:
 

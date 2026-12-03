@@ -76,6 +76,12 @@ It picks the components from the GPUs it finds through NVML (`src/nvml.rs`):
 - TensorRT-RTX, from the libaji release.
 - The models: the same archives MangaJaNai GUI installs.
 
+TensorRT (its runtime, the builder packs and TensorRT-RTX) is a component the user can leave out:
+`setup --no-tensorrt` records `declined_tensorrt` in `setup.json` (and removes it), `--tensorrt`
+clears it. Without it, `--backend cuda` (what `tensorrt` now means too) runs on libaji's built-in CUDA
+kernels alone on compute 8.0+ (`nvml::CudaSupport`, `upscaler::CudaRuntime`); compute 7.5 needs
+TensorRT (DirectML on Windows; on Linux setup refuses to leave it out).
+
 To change a TensorRT/ORT/DirectML version:
 
 1. Bump `TAG` and the pins in animejanai-inference `scripts/runtime_packs.py`.

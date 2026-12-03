@@ -5,7 +5,11 @@
 //! - An NVIDIA GPU: the TensorRT runtime, the builder resources for each GPU generation present (or
 //!   the PTX fallback for one without its own), and on Windows TensorRT-RTX on the GPUs it's the
 //!   default for (RTX 20 series and newer). A GPU older than TensorRT supports (compute capability
-//!   below 7.5, `nvml::TRT_MIN_COMPUTE`) counts as no NVIDIA GPU.
+//!   below 7.5, `nvml::TRT_MIN_COMPUTE`) counts as no NVIDIA GPU. TensorRT (the runtime, its
+//!   builder packs and TensorRT-RTX) is a component the user can leave out: `--no-tensorrt` marks
+//!   it not selected in `setup.json` (and removes it), `--tensorrt` selects it again. Without it,
+//!   RTX 30 series and newer run on libaji's built-in CUDA kernels alone; on Linux an RTX 20 / GTX
+//!   16 series GPU can't, so there setup refuses to leave it out.
 //! - Models: MangaJaNai and IllustrationJaNai, plus the DAT2/HAT variant this GPU runs best (bf16 on
 //!   NVIDIA compute capability 8.0+, fp32 otherwise).
 //!
@@ -67,6 +71,9 @@ const DOWNLOAD_DIR: &str = ".setup-download";
 
 pub struct Options {
     pub no_models: bool,
+    /// `--tensorrt` (Some(true)) / `--no-tensorrt` (Some(false)): select or leave out TensorRT,
+    /// remembered in `setup.json`; None keeps what was chosen before (selected by default).
+    pub tensorrt: Option<bool>,
     pub check: bool,
     /// A folder holding the archives by asset name (and the runtime packs-<platform>.json), used
     /// instead of downloading; the index isn't pin-checked, the archives still are.
@@ -90,7 +97,7 @@ pub struct StoreMode {
 
 impl Options {
     pub fn private(no_models: bool) -> Options {
-        Options { no_models, check: false, mirror: None, lines: false, store: None, remove: false }
+        Options { no_models, tensorrt: None, check: false, mirror: None, lines: false, store: None, remove: false }
     }
 }
 
@@ -154,6 +161,9 @@ struct State {
     /// Set in store mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store: Option<StoreMode>,
+    /// TensorRT was left out (`--no-tensorrt`): setup doesn't install it until `--tensorrt`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    declined_tensorrt: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -195,11 +205,13 @@ pub fn install_dir() -> PathBuf {
 }
 
 /// Whether setup has installed the runtime here (libaji alone ships with the program, so this looks
-/// for what setup adds).
+/// for what setup adds, or for setup having left TensorRT out where the built-in CUDA kernels are).
 pub fn runtime_installed(dir: &Path) -> bool {
     let probe: &[&str] = if cfg!(windows) { &["nvinfer_11.dll", "onnxruntime.dll"] } else { &["libnvinfer.so.11"] };
     // store mode: libaji loads TensorRT from the pack store through aji-runtime.json
-    probe.iter().any(|f| dir.join(f).is_file()) || dir.join("aji-runtime.json").is_file()
+    probe.iter().any(|f| dir.join(f).is_file())
+        || dir.join("aji-runtime.json").is_file()
+        || (load_state(dir).declined_tensorrt && crate::upscaler::cuda_native_available(dir))
 }
 
 /// The store mode setup recorded in `dir`, if any.
@@ -374,10 +386,11 @@ fn pack_url(p: &Pack) -> String {
     }
 }
 
-/// What this machine needs, in install order.
-fn plan(opts: &Options, gpus: &[nvml::Gpu]) -> Result<Vec<Component>, String> {
+/// What this machine needs, in install order. `declined`: TensorRT is left out.
+fn plan(opts: &Options, gpus: &[nvml::Gpu], declined: bool) -> Result<Vec<Component>, String> {
+    check_linux_gpus(gpus, declined)?;
     let packs = runtime_index(opts)?;
-    let (all_gpus, gpus) = (gpus, &nvml::trt_gpus(gpus));
+    let gpus = &nvml::trt_gpus(gpus);
     let pack = |name: &str| packs.iter().find(|p| p.name == name).cloned();
     let runtime = |p: Pack| Component {
         url: pack_url(&p),
@@ -394,7 +407,7 @@ fn plan(opts: &Options, gpus: &[nvml::Gpu]) -> Result<Vec<Component>, String> {
     if cfg!(windows) {
         out.push(runtime(pack("dml-runtime").ok_or("the runtime packs have no dml-runtime")?));
     }
-    if !gpus.is_empty() {
+    if !gpus.is_empty() && !declined {
         out.push(runtime(pack("trt-runtime").ok_or("the runtime packs have no trt-runtime")?));
         let sms: BTreeSet<String> = gpus.iter().map(|g| g.sm()).collect();
         let mut builders = BTreeSet::new();
@@ -418,8 +431,6 @@ fn plan(opts: &Options, gpus: &[nvml::Gpu]) -> Result<Vec<Component>, String> {
                 files: Vec::new(),
             });
         }
-    } else if !cfg!(windows) {
-        return Err(no_trt_gpu_on_linux(all_gpus));
     }
     if !opts.no_models {
         let bf16 = gpus.iter().any(|g| g.major >= 8);
@@ -513,14 +524,95 @@ fn print_gpus(gpus: &[nvml::Gpu]) {
     }
 }
 
-/// Linux, where TensorRT is the only backend, without a GPU it runs on.
+/// Linux, where CUDA is the only backend, without a GPU it runs on.
 fn no_trt_gpu_on_linux(gpus: &[nvml::Gpu]) -> String {
     if gpus.is_empty() {
-        "no NVIDIA GPU found. On Linux mangajanai runs on TensorRT, which needs an NVIDIA GPU and driver.".into()
+        "no NVIDIA GPU found. On Linux mangajanai runs on CUDA, which needs an NVIDIA GPU and driver.".into()
     } else {
         let found: Vec<String> = gpus.iter().map(|g| format!("{} is compute {}.{}", g.name, g.major, g.minor)).collect();
-        format!("{}; {}. On Linux mangajanai runs on TensorRT only, so it can't upscale on this PC.", nvml::trt_needs(), found.join(", "))
+        format!("{}; {}. On Linux mangajanai runs on CUDA only, so it can't upscale on this PC.", nvml::trt_needs(), found.join(", "))
     }
+}
+
+/// On Linux, where CUDA is the only backend: an error unless a GPU can run it, with TensorRT or,
+/// when it's left out (`declined`), on the built-in CUDA kernels alone (compute 8.0+).
+fn check_linux_gpus(gpus: &[nvml::Gpu], declined: bool) -> Result<(), String> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    let trt = nvml::trt_gpus(gpus);
+    if trt.is_empty() {
+        return Err(no_trt_gpu_on_linux(gpus));
+    }
+    if declined && !trt.iter().any(nvml::Gpu::native_capable) {
+        let found: Vec<String> = trt.iter().map(|g| format!("{} is compute {}.{}", g.name, g.major, g.minor)).collect();
+        let (major, minor) = nvml::NATIVE_MIN_COMPUTE;
+        return Err(format!(
+            "TensorRT can't be left out on this PC: {}, and without TensorRT the built-in CUDA kernels need compute {major}.{minor}+. On Linux mangajanai runs on CUDA only. Run `mangajanai setup --tensorrt`.",
+            found.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Whether TensorRT is left out this run: as the flag says, else as setup.json remembers.
+fn tensorrt_declined(opts: &Options, state: &State) -> bool {
+    opts.tensorrt.map_or(state.declined_tensorrt, |selected| !selected)
+}
+
+/// With TensorRT left out: say so, and which GPUs that leaves without CUDA.
+fn print_tensorrt_declined(gpus: &[nvml::Gpu]) {
+    eprintln!("TensorRT: not selected (`mangajanai setup --tensorrt` adds it)");
+    for g in nvml::trt_gpus(gpus).iter().filter(|g| cfg!(windows) && !g.native_capable()) {
+        eprintln!("  {} needs TensorRT for CUDA upscaling, so it upscales on DirectML", g.name);
+    }
+}
+
+/// The components that make up TensorRT: its runtime, the builder packs, TensorRT-RTX.
+fn is_tensorrt_component(name: &str) -> bool {
+    name.starts_with("trt-")
+}
+
+/// With TensorRT left out: remove the TensorRT components setup installed here (libaji's own files
+/// stay), returning the files removed.
+fn remove_tensorrt(dir: &Path, state: &mut State) -> Vec<String> {
+    let mut removed = Vec::new();
+    for name in state.components.keys().filter(|k| is_tensorrt_component(k)).cloned().collect::<Vec<_>>() {
+        if let Some(c) = state.components.remove(&name) {
+            for f in c.files.iter().filter(|f| !is_libaji(f)) {
+                if std::fs::remove_file(dir.join(f)).is_ok() {
+                    removed.push(f.clone());
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// After the plan: remember the TensorRT choice and, with it left out, remove what setup installed
+/// of it (`--check`: only say what would go).
+fn apply_tensorrt_choice(dir: &Path, state: &mut State, declined: bool, check: bool) -> Result<(), String> {
+    if check {
+        if declined {
+            for name in state.components.keys().filter(|k| is_tensorrt_component(k)) {
+                eprintln!("  {name:<32} {:<26} {:>8}  to remove (TensorRT not selected)", "", "");
+            }
+        }
+        return Ok(());
+    }
+    let mut changed = state.declined_tensorrt != declined;
+    state.declined_tensorrt = declined;
+    if declined {
+        let removed = remove_tensorrt(dir, state);
+        if !removed.is_empty() {
+            eprintln!("  removed TensorRT from this folder ({} file(s)): not selected", removed.len());
+            changed = true;
+        }
+    }
+    if changed {
+        save_state(dir, state)?;
+    }
+    Ok(())
 }
 
 /// Run setup. Returns the exit code.
@@ -542,8 +634,13 @@ pub fn run(opts: &Options) -> Result<i32, String> {
     let lines = Lines(opts.lines);
     let gpus = nvml::gpus();
     print_gpus(&gpus);
-    let wanted = plan(opts, &gpus)?;
     let mut state = load_state(&dir);
+    let declined = tensorrt_declined(opts, &state);
+    if declined {
+        print_tensorrt_declined(&gpus);
+    }
+    let wanted = plan(opts, &gpus, declined)?;
+    apply_tensorrt_choice(&dir, &mut state, declined, opts.check)?;
     refresh_unchanged(&dir, &wanted, &mut state)?;
     let needed = |c: &Component, state: &State| needed(&dir, c, state);
 
@@ -648,17 +745,16 @@ fn store_index(opts: &Options) -> Result<aji_runtime::Index, String> {
 
 /// What store mode installs, as `aji_runtime::Index::select` wants: TensorRT with this machine's
 /// builder packs, TensorRT-RTX where it's the default (if this folder has its libaji backend),
-/// and the models, chosen as in [`plan`].
-fn store_wants(dir: &Path, gpus: &[nvml::Gpu], no_models: bool) -> Result<Vec<String>, String> {
-    let (all_gpus, gpus) = (gpus, &nvml::trt_gpus(gpus));
+/// unless TensorRT is left out (`declined`), and the models, chosen as in [`plan`].
+fn store_wants(dir: &Path, gpus: &[nvml::Gpu], no_models: bool, declined: bool) -> Result<Vec<String>, String> {
+    check_linux_gpus(gpus, declined)?;
+    let gpus = &nvml::trt_gpus(gpus);
     let mut w = Vec::new();
-    if !gpus.is_empty() {
+    if !gpus.is_empty() && !declined {
         w.push("trt".to_string());
         if cfg!(windows) && gpus.iter().any(trtrtx_default) && dir.join("aji_trtrtx.dll").is_file() {
             w.push("trtrtx".to_string());
         }
-    } else if !cfg!(windows) {
-        return Err(no_trt_gpu_on_linux(all_gpus));
     }
     if !no_models {
         let bf16 = gpus.iter().any(|g| g.major >= 8);
@@ -716,8 +812,13 @@ fn run_store(opts: &Options, dir: &Path, mode: &StoreMode) -> Result<i32, String
     let lines = Lines(opts.lines);
     let gpus = nvml::gpus();
     print_gpus(&gpus);
+    let mut state = load_state(dir);
+    let declined = tensorrt_declined(opts, &state);
+    if declined {
+        print_tensorrt_declined(&gpus);
+    }
     let index = store_index(opts)?;
-    let wants = store_wants(dir, &gpus, opts.no_models)?;
+    let wants = store_wants(dir, &gpus, opts.no_models, declined)?;
     // only the GPUs TensorRT runs on get builder packs
     let rgpus: Vec<aji_runtime::nvml::Gpu> = nvml::trt_gpus(&gpus)
         .into_iter()
@@ -740,7 +841,7 @@ fn run_store(opts: &Options, dir: &Path, mode: &StoreMode) -> Result<i32, String
             files: p.files.iter().map(|f| PackFile { path: f.path.clone(), sha256: f.sha256.clone(), bytes: f.bytes }).collect(),
         });
     }
-    let mut state = load_state(dir);
+    apply_tensorrt_choice(dir, &mut state, declined, opts.check)?;
     refresh_unchanged(dir, &private, &mut state)?;
     let store = store_open()?;
     eprintln!("\nInstall folder: {}", dir.display());
@@ -1000,16 +1101,16 @@ mod tests {
     fn store_wants_follow_the_gpus() {
         let dir = std::env::temp_dir();
         let g = |major, minor| nvml::Gpu { name: "g".into(), major, minor };
-        let w = store_wants(&dir, &[g(7, 5)], false).unwrap();
+        let w = store_wants(&dir, &[g(7, 5)], false, false).unwrap();
         assert_eq!(w[0], "trt");
         assert_eq!(w[w.len() - 3..], ["models-mangajanai", "models-illustrationjanai", "models-illustrationjanai-fp32"]);
-        let w = store_wants(&dir, &[g(12, 0)], true).unwrap();
+        let w = store_wants(&dir, &[g(12, 0)], true, false).unwrap();
         assert_eq!(w[0], "trt");
         assert!(!w.iter().any(|x| x.starts_with("models-")));
         if cfg!(windows) {
-            assert_eq!(store_wants(&dir, &[], true).unwrap(), Vec::<String>::new(), "DirectML only");
+            assert_eq!(store_wants(&dir, &[], true, false).unwrap(), Vec::<String>::new(), "DirectML only");
         } else {
-            assert!(store_wants(&dir, &[], true).is_err());
+            assert!(store_wants(&dir, &[], true, false).is_err());
         }
     }
 
@@ -1041,8 +1142,8 @@ mod tests {
             .map(|n| serde_json::json!({"name": n, "version": "1", "asset": format!("{n}.7z"), "sha256": "x", "bytes": 1}))
             .collect();
         std::fs::write(dir.join(format!("packs-{}.json", platform())), serde_json::json!({ "packs": packs }).to_string()).unwrap();
-        let opts = Options { no_models: true, check: true, mirror: Some(dir.clone()), lines: false, store: None, remove: false };
-        let names = |gpus: &[nvml::Gpu]| plan(&opts, gpus).map(|v| v.into_iter().map(|c| c.name).filter(|n| n != "trt-rtx").collect::<Vec<_>>());
+        let opts = Options { no_models: true, tensorrt: None, check: true, mirror: Some(dir.clone()), lines: false, store: None, remove: false };
+        let names = |gpus: &[nvml::Gpu]| plan(&opts, gpus, false).map(|v| v.into_iter().map(|c| c.name).filter(|n| n != "trt-rtx").collect::<Vec<_>>());
         let dml: &[&str] = if cfg!(windows) { &["dml-runtime"] } else { &[] };
 
         // a GTX 1080 next to an RTX 3080: only the 3080 gets TensorRT's builder pack, no PTX
@@ -1070,16 +1171,133 @@ mod tests {
     fn store_wants_treat_pre_turing_gpus_as_no_nvidia_gpu() {
         let dir = std::env::temp_dir();
         // mixed: TensorRT for the new GPU (aji-runtime then picks its builder pack)
-        let w = store_wants(&dir, &[gpu("GTX 1080", 6, 1), gpu("RTX 3080", 8, 6)], true).unwrap();
+        let w = store_wants(&dir, &[gpu("GTX 1080", 6, 1), gpu("RTX 3080", 8, 6)], true, false).unwrap();
         assert_eq!(w[0], "trt");
         // only old: as without an NVIDIA GPU, with the fp32 model variant
         let old = [gpu("GTX 1080", 6, 1)];
         if cfg!(windows) {
-            assert_eq!(store_wants(&dir, &old, true).unwrap(), Vec::<String>::new());
-            assert_eq!(store_wants(&dir, &old, false).unwrap().last().map(String::as_str), Some("models-illustrationjanai-fp32"));
+            assert_eq!(store_wants(&dir, &old, true, false).unwrap(), Vec::<String>::new());
+            assert_eq!(store_wants(&dir, &old, false, false).unwrap().last().map(String::as_str), Some("models-illustrationjanai-fp32"));
         } else {
-            let e = store_wants(&dir, &old, true).unwrap_err();
-            assert!(e.contains("compute capability 7.5+") && e.contains("on TensorRT only"), "{e}");
+            let e = store_wants(&dir, &old, true, false).unwrap_err();
+            assert!(e.contains("compute capability 7.5+") && e.contains("on CUDA only"), "{e}");
         }
+    }
+
+    // ---- TensorRT left out (`--no-tensorrt`) ------------------------------------------------
+
+    /// A mirror folder with a runtime index of these packs, for [`plan`].
+    fn mirror(tag: &str, names: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mangajanai-setup-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let packs: Vec<_> = names
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "version": "1", "asset": format!("{n}.7z"), "sha256": "x", "bytes": 1}))
+            .collect();
+        std::fs::write(dir.join(format!("packs-{}.json", platform())), serde_json::json!({ "packs": packs }).to_string()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn plan_leaves_tensorrt_out_when_declined() {
+        let dir = mirror("declined", &["dml-runtime", "trt-runtime", "trt-sm75", "trt-sm86", "trt-ptx"]);
+        let opts = Options { no_models: true, tensorrt: None, check: true, mirror: Some(dir.clone()), lines: false, store: None, remove: false };
+        let names = |gpus: &[nvml::Gpu], declined| plan(&opts, gpus, declined).map(|v| v.into_iter().map(|c| c.name).collect::<Vec<_>>());
+        let dml: Vec<&str> = if cfg!(windows) { vec!["dml-runtime"] } else { vec![] };
+        let with = |extra: &[&'static str]| dml.iter().copied().chain(extra.iter().copied()).collect::<Vec<_>>();
+        let (sm75, sm86) = (gpu("RTX 2080", 7, 5), gpu("RTX 3080", 8, 6));
+
+        // selected: the runtime, the builder pack, and TensorRT-RTX where it's the default
+        let rtx: &[&str] = if cfg!(windows) { &["trt-rtx"] } else { &[] };
+        assert_eq!(names(std::slice::from_ref(&sm86), false).unwrap(), with(&[&["trt-runtime", "trt-sm86"], rtx].concat()));
+        assert_eq!(names(std::slice::from_ref(&sm75), false).unwrap(), with(&[&["trt-runtime", "trt-sm75"], rtx].concat()));
+
+        // declined: none of TensorRT's packs
+        assert_eq!(names(std::slice::from_ref(&sm86), true).unwrap(), with(&[]));
+        if cfg!(windows) {
+            // an RTX 20 runs on DirectML without it
+            assert_eq!(names(std::slice::from_ref(&sm75), true).unwrap(), with(&[]));
+        } else {
+            // on Linux an RTX 20 has nothing to run on without it
+            let e = names(std::slice::from_ref(&sm75), true).unwrap_err();
+            assert!(e.contains("RTX 2080 is compute 7.5") && e.contains("compute 8.0+") && e.contains("--tensorrt"), "{e}");
+            // next to an RTX 30 it's fine: that one runs on the native kernels
+            assert_eq!(names(&[sm75.clone(), sm86.clone()], true).unwrap(), with(&[]));
+        }
+        // no GPU TensorRT runs on: the same either way (DirectML on Windows; an error on Linux)
+        let old = [gpu("GTX 1080", 6, 1)];
+        assert_eq!(names(&old, true).is_ok(), cfg!(windows));
+        assert_eq!(names(&old, false).is_ok(), cfg!(windows));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_wants_leave_tensorrt_out_when_declined() {
+        let dir = std::env::temp_dir();
+        let (sm75, sm86) = (gpu("RTX 2080", 7, 5), gpu("RTX 3080", 8, 6));
+        assert_eq!(store_wants(&dir, std::slice::from_ref(&sm86), true, false).unwrap()[0], "trt");
+        assert_eq!(store_wants(&dir, std::slice::from_ref(&sm86), true, true).unwrap(), Vec::<String>::new());
+        // the models still follow the GPU
+        let w = store_wants(&dir, std::slice::from_ref(&sm86), false, true).unwrap();
+        assert_eq!(w, ["models-mangajanai", "models-illustrationjanai", "models-illustrationjanai-bf16"]);
+        if cfg!(windows) {
+            assert_eq!(store_wants(&dir, std::slice::from_ref(&sm75), true, true).unwrap(), Vec::<String>::new());
+        } else {
+            assert!(store_wants(&dir, std::slice::from_ref(&sm75), true, true).unwrap_err().contains("--tensorrt"));
+        }
+    }
+
+    #[test]
+    fn the_tensorrt_choice_is_remembered() {
+        let opts = |t| Options { tensorrt: t, ..Options::private(true) };
+        let mut state = State::default();
+        assert!(!tensorrt_declined(&opts(None), &state), "selected by default");
+        assert!(tensorrt_declined(&opts(Some(false)), &state));
+        state.declined_tensorrt = true;
+        assert!(tensorrt_declined(&opts(None), &state), "remembered");
+        assert!(!tensorrt_declined(&opts(Some(true)), &state), "--tensorrt selects it again");
+
+        // setup.json: absent before, written only when declined
+        let old: State = serde_json::from_str(r#"{"components":{}}"#).unwrap();
+        assert!(!old.declined_tensorrt);
+        assert!(!serde_json::to_string(&old).unwrap().contains("declined"));
+        let back: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(back.declined_tensorrt);
+    }
+
+    #[test]
+    fn declining_tensorrt_removes_it_but_not_libaji() {
+        let dir = std::env::temp_dir().join(format!("mangajanai-setup-remove-trt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["nvinfer_11.dll", "nvinfer_builder_resource_sm86_11.dll", "aji_trtrtx.dll", "tensorrt_rtx_1_7.dll", "onnxruntime.dll"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let mut state = State::default();
+        state.components.insert("trt-runtime".into(), installed(&["nvinfer_11.dll"]));
+        state.components.insert("trt-sm86".into(), installed(&["nvinfer_builder_resource_sm86_11.dll"]));
+        state.components.insert("trt-rtx".into(), installed(&["aji_trtrtx.dll", "tensorrt_rtx_1_7.dll"]));
+        state.components.insert("dml-runtime".into(), installed(&["onnxruntime.dll"]));
+        state.components.insert("models-mangajanai".into(), installed(&[]));
+
+        // --check: nothing changes
+        apply_tensorrt_choice(&dir, &mut state, true, true).unwrap();
+        assert!(!state.declined_tensorrt && state.components.len() == 5 && dir.join("nvinfer_11.dll").is_file());
+
+        apply_tensorrt_choice(&dir, &mut state, true, false).unwrap();
+        assert!(state.declined_tensorrt);
+        assert_eq!(state.components.keys().collect::<Vec<_>>(), ["dml-runtime", "models-mangajanai"]);
+        for gone in ["nvinfer_11.dll", "nvinfer_builder_resource_sm86_11.dll", "tensorrt_rtx_1_7.dll"] {
+            assert!(!dir.join(gone).exists(), "{gone}");
+        }
+        for kept in ["aji_trtrtx.dll", "onnxruntime.dll"] {
+            assert!(dir.join(kept).is_file(), "{kept}");
+        }
+        assert!(load_state(&dir).declined_tensorrt, "saved");
+
+        // --tensorrt: remembered as selected again
+        apply_tensorrt_choice(&dir, &mut state, false, false).unwrap();
+        assert!(!load_state(&dir).declined_tensorrt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

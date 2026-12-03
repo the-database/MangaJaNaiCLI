@@ -100,6 +100,21 @@ pub fn runtime_dirs(aji_dir: &Path) -> Option<Vec<PathBuf>> {
     Some(dirs.into_iter().map(|s| if Path::new(s).is_absolute() { PathBuf::from(s) } else { aji_dir.join(s) }).collect())
 }
 
+/// The one pack folder `key` (`trt`, `trtrtx`) names in the `aji-runtime.json` libaji in `aji_dir`
+/// reads (`AJI_RUNTIME_JSON` when set, as libaji does: MangaJaNai GUI's AppImage sets it), if that
+/// folder exists. Relative folders resolve against `aji_dir`, as in [`runtime_dirs`].
+pub fn runtime_pack(aji_dir: &Path, key: &str) -> Option<PathBuf> {
+    let json = std::env::var_os("AJI_RUNTIME_JSON").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| aji_dir.join("aji-runtime.json"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(json).ok()?).ok()?;
+    let s = match &v[key] {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Array(a) => a.iter().find_map(|x| x.as_str())?,
+        _ => return None,
+    };
+    let dir = if Path::new(s).is_absolute() { PathBuf::from(s) } else { aji_dir.join(s) };
+    dir.is_dir().then_some(dir)
+}
+
 /// Before libaji loads from `aji_dir`: when a folder its `aji-runtime.json` names is missing, why,
 /// instead of a missing-runtime error later. Only the folders this copy uses count, so a GUI copy
 /// that keeps its runtime inside itself still runs while the shared store's drive is unplugged.

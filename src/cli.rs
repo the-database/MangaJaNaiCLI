@@ -15,8 +15,8 @@ const CONFIG_NAME: &str = "mangajanai.ini";
 
 fn help(prog: &str) -> String {
     format!(
-        r#"{prog} {version}: batch image and manga upscaling with TensorRT (also DirectML and TensorRT-RTX
-on Windows), through libaji.
+        r#"{prog} {version}: batch image and manga upscaling on CUDA (also DirectML on Windows), through
+libaji.
 
 Usage:
   {prog} [inputs...] [options]          upscale (settings from {CONFIG_NAME} and/or flags)
@@ -26,6 +26,9 @@ Usage:
   {prog} setup [--no-models] [--check]  download what this PC needs to upscale (the GPU runtime and
                                         the models), next to the program; run it again to update
                                         (--progress lines: also report on stdout for programs)
+                                        --no-tensorrt: leave TensorRT out from now on (and remove
+                                        it): RTX 30 series and newer then run only the models the
+                                        built-in CUDA kernels can; --tensorrt: add it again
                                         --store --app-id ID --app-path EXE: an app's install,
                                         sharing TensorRT and the models with other apps through
                                         the per-user pack store; --remove: drop it from the store
@@ -70,7 +73,9 @@ Saving:
                             help slow formats like lossless jxl keep several GPUs busy
 
 GPU:
-  --backend <b>             auto (default) | tensorrt | directml | tensorrt-rtx
+  --backend <b>             auto (default) | cuda | directml (Windows). cuda: the built-in CUDA
+                            kernels, TensorRT-RTX or TensorRT engines for the models they can't
+                            run (tensorrt, tensorrt-rtx: CUDA with only those engines)
   --device <d>              first (default) | all | 0,1 (numbers from `{prog} devices`)
   --streams <n>             inference threads per GPU (default 1). 2 doubles VRAM; it rarely
                             helps on TensorRT, which tiles on the GPU, but may on DirectML
@@ -188,6 +193,8 @@ struct Flags {
     force: bool,
     // setup
     no_models: bool,
+    /// `--tensorrt` / `--no-tensorrt`
+    tensorrt: Option<bool>,
     check: bool,
     mirror: Option<PathBuf>,
     store: bool,
@@ -305,6 +312,8 @@ fn parse_flags(args: Vec<String>) -> Result<Flags, String> {
             "--gray" => f.gray = true,
             "--force" => f.force = true,
             "--no-models" => f.no_models = true,
+            "--no-tensorrt" => f.tensorrt = Some(false),
+            "--tensorrt" => f.tensorrt = Some(true),
             "--check" => f.check = true,
             "--mirror" => f.mirror = Some(value(&key)?.into()),
             "--store" => f.store = true,
@@ -359,6 +368,7 @@ fn dispatch(mut args: Vec<String>) -> Result<i32, String> {
             };
             return crate::setup::run(&crate::setup::Options {
                 no_models: flags.no_models,
+                tensorrt: flags.tensorrt,
                 check: flags.check,
                 mirror: flags.mirror.clone(),
                 lines: flags.lines,
@@ -823,17 +833,18 @@ fn device_ids(aji_dir: &Path, backend: BackendChoice, spec: Option<&str>) -> Res
         return Ok(vec![0]);
     }
     let aji = upscaler::load_aji(aji_dir).map_err(|e| format!("loading libaji from {}: {e}", aji_dir.display()))?;
-    // GPUs too old for TensorRT aren't on its list (as in `devices`), so Auto takes DirectML's
+    // GPUs CUDA can't run on aren't on its list (as in `devices`), so Auto takes DirectML's
+    let rt = upscaler::CudaRuntime::probe(aji_dir);
     let mut too_old = Vec::new();
     let devices = backend
         .candidates()
         .iter()
         .find_map(|&b| {
-            let (devices, old) = upscaler::split_devices(b, aji.devices(b).ok()?);
+            let (devices, old) = upscaler::split_devices(b, aji.devices(b).ok()?, rt);
             too_old.extend(old);
             Some(devices).filter(|d| !d.is_empty())
         })
-        .ok_or_else(|| if too_old.is_empty() { "no compatible GPU found".to_string() } else { upscaler::too_old_message(&too_old) })?;
+        .ok_or_else(|| if too_old.is_empty() { "no compatible GPU found".to_string() } else { upscaler::unusable_message(&too_old, rt) })?;
     if spec.eq_ignore_ascii_case("all") {
         return Ok(devices.iter().map(|d| d.id).collect());
     }
@@ -845,7 +856,7 @@ fn device_ids(aji_dir: &Path, backend: BackendChoice, spec: Option<&str>) -> Res
         } else if devices.iter().any(|d| d.id == n) {
             n
         } else if let Some(d) = too_old.iter().find(|d| d.id == n) {
-            return Err(format!("--device: {}", upscaler::too_old_message(std::slice::from_ref(d))));
+            return Err(format!("--device: {}", upscaler::unusable_message(std::slice::from_ref(d), rt)));
         } else {
             return Err(format!("--device: no GPU {n} (there are {}; see `devices`)", devices.len()));
         };
@@ -946,15 +957,17 @@ fn devices(flags: &Flags) -> Result<i32, String> {
     let aji_dir = flags.aji_dir.clone().unwrap_or_else(default_aji_dir);
     check_store(&aji_dir)?;
     let aji = upscaler::load_aji(&aji_dir).map_err(|e| format!("loading libaji from {}: {e}", aji_dir.display()))?;
+    let rt = upscaler::CudaRuntime::probe(&aji_dir);
     let backends: Vec<Backend> = match flags.backend {
         Some(b) => b.candidates().to_vec(),
         None if cfg!(windows) => vec![Backend::TensorRt, Backend::TensorRtRtx, Backend::DirectMl],
         None => vec![Backend::TensorRt],
     };
     for b in backends {
-        match aji.devices(b).map(|list| upscaler::split_devices(b, list)) {
+        let name = upscaler::backend_name(b);
+        match aji.devices(b).map(|list| upscaler::split_devices(b, list, rt)) {
             Ok((list, old)) if !list.is_empty() || !old.is_empty() => {
-                println!("{}:", b.label());
+                println!("{name}:");
                 for (i, d) in list.iter().enumerate() {
                     let cc = d.compute_capability.map_or(String::new(), |(a, b)| format!(", compute {a}.{b}"));
                     println!("  {i}  {}  ({:.1} GB{cc}; id {})", d.name, d.vram_bytes as f64 / (1u64 << 30) as f64, d.id);
@@ -963,11 +976,15 @@ fn devices(flags: &Flags) -> Result<i32, String> {
                 let (major, minor) = crate::nvml::TRT_MIN_COMPUTE;
                 for d in &old {
                     let cc = d.compute_capability.map_or(String::new(), |(a, b)| format!("compute {a}.{b}; "));
-                    println!("  -  {}  ({cc}too old for {}, which needs compute {major}.{minor}+)", d.name, b.label());
+                    if b == Backend::TensorRt && rt.support(d.compute_capability) == crate::nvml::CudaSupport::NeedsTensorRt {
+                        println!("  -  {}  ({cc}needs the TensorRT component: `mangajanai setup --tensorrt`)", d.name);
+                    } else {
+                        println!("  -  {}  ({cc}too old for {name}, which needs compute {major}.{minor}+)", d.name);
+                    }
                 }
             }
-            Ok(_) => println!("{}: no devices", b.label()),
-            Err(e) => println!("{}: not available ({e})", b.label()),
+            Ok(_) => println!("{name}: no devices"),
+            Err(e) => println!("{name}: not available ({e})"),
         }
     }
     Ok(0)

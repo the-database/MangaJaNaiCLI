@@ -1,7 +1,7 @@
 # MangaJaNaiCLI
 
-Batch image and manga upscaling from the command line, with ONNX models on TensorRT (also DirectML
-and TensorRT-RTX on Windows). The command-line counterpart of
+Batch image and manga upscaling from the command line, with ONNX models on CUDA (NVIDIA GPUs) or,
+on Windows, DirectML (any GPU). The command-line counterpart of
 [MangaJaNai GUI](https://github.com/the-database/MangaJaNaiGUI) and the successor to the
 Python [MangaJaNaiTRT](https://github.com/the-database/MangaJaNaiTRT). It's built from the same
 parts as the GUI: [yosh](https://github.com/the-database/yosh)'s imaging core for decoding,
@@ -25,9 +25,11 @@ The command is `mangajanai`. The same program is MangaJaNai GUI's upscaling back
   trick, denoised and un-premultiplied.
 - Engines are built once per model, tile size and GPU, and cached; tiles are sized to the GPU's free
   memory. Several GPUs, or several streams on one, share the work.
-- On RTX 30 series and newer, supported models run on native GPU kernels instead of an engine, with
-  nothing to build. Each run says which models do (`Native kernels: <model>`) and why any other
-  doesn't. `AJI_NATIVE=off` turns them off.
+- CUDA (`--backend cuda`, what Auto picks on an NVIDIA GPU) runs supported models on libaji's
+  built-in CUDA kernels on RTX 30 series and newer, with nothing to build, and the others on
+  TensorRT engines (TensorRT-RTX on Windows where it's installed). Each run says which models run on
+  the native kernels (`Native kernels: <model>`) and why any other doesn't. `AJI_NATIVE=off` turns
+  them off. `--backend tensorrt` (the name before CUDA) still works.
 
 ## Install
 
@@ -42,10 +44,17 @@ The command is `mangajanai`. The same program is MangaJaNai GUI's upscaling back
 
    `mangajanai setup --check` lists what it would download without downloading. Run `mangajanai setup`
    again after an update to fetch what changed. Every download is checked against a pinned SHA-256.
+
+   TensorRT (with TensorRT-RTX) is a few GB. `mangajanai setup --no-tensorrt` leaves it out, and
+   removes it if it's there; later runs of setup remember that until `--tensorrt`. Without it, RTX
+   30 series and newer upscale on the built-in CUDA kernels alone: a model they can't run fails (on
+   Windows, Auto runs it on DirectML instead). RTX 20 / GTX 16 series GPUs need TensorRT for CUDA, so
+   without it they upscale on DirectML on Windows, and on Linux setup won't leave it out.
 3. Run `mangajanai <input> -o <output>`.
 
-All you need beforehand is a GPU driver. On Linux, mangajanai runs on TensorRT only, so it needs an
-NVIDIA GeForce RTX 20 / GTX 16 series or newer GPU (compute capability 7.5+) and driver. The runtime comes from setup; no CUDA or TensorRT install is needed.
+All you need beforehand is a GPU driver. On Linux, mangajanai runs on CUDA only, so it needs an
+NVIDIA GeForce RTX 20 / GTX 16 series or newer GPU (compute capability 7.5+; without TensorRT, RTX 30
+series or newer, 8.0+) and driver. The runtime comes from setup; no CUDA or TensorRT install is needed.
 
 On Windows, if you skip setup and MangaJaNai GUI is installed, mangajanai uses the GUI's inference
 runtime and models. To use a runtime from elsewhere instead (e.g. an mpv-AnimeJaNai
@@ -142,12 +151,12 @@ mangajanai bench 2x_model.onnx --tile 512 --iters 20
   `--even-tiles` (TensorRT) splits pages into even tiles of at most that. Tiles overlap by 128 px
   and blend only at the centre of the overlap, which keeps generated screentone seamless; a
   smaller `--overlap` is faster but can show seams.
-- **TensorRT-RTX** (`--backend tensorrt-rtx`, Windows, RTX 20 series and newer) builds engines in
+- **TensorRT-RTX** (Windows, RTX 20 series and newer; `--backend tensorrt-rtx`) builds engines in
   seconds instead of minutes. Its speed relative to TensorRT depends on the model and the pages: on
   an RTX 5090 it was 26-32% faster with MangaJaNai ESRGAN on a volume's pages and about the same
   with FDAT_M and SPAN_S, while TensorRT was 6-30% faster on mixed page sizes. A model that fails on
-  it falls back to TensorRT. Auto tries it first on the GPUs `setup` installs it for (RTX 20 /
-  GTX 16 series and newer), then TensorRT, then DirectML, as MangaJaNai GUI and yosh do.
+  it falls back to TensorRT. CUDA and Auto take it on the GPUs `setup` installs it for (RTX 20 /
+  GTX 16 series and newer), else TensorRT; Auto then DirectML, as MangaJaNai GUI and yosh do.
 - **`--workers <n>`** (`[output] workers`) sets how many threads decode and encode images. The
   default, half the CPU's threads up to 8 and at least 4 per GPU, keeps one GPU busy with any
   format. Several GPUs can outrun the encoders: on 4x RTX 5090 (48 threads, 1050x1500 pages at

@@ -121,7 +121,7 @@ jobs:
           Copy-Item target/release/mangajanai.exe package-trt/
           gh release download $env:AJI_VERSION -R the-database/animejanai-inference -p aji-windows-x64.zip
           Expand-Archive aji-windows-x64.zip aji
-          foreach ($f in 'aji.dll', 'aji_trt.dll', 'aji_dml.dll') { Copy-Item "aji/$f" package-trt/ }
+          foreach ($f in 'aji.dll', 'aji_trt.dll', 'aji_cuda.dll', 'aji_dml.dll') { Copy-Item "aji/$f" package-trt/ }
           # aji_trtrtx.dll alone (its runtime comes from the pack store in `setup --store`, or with the
           # private trt-rtx component), from libaji releases that publish it separately
           gh release download $env:AJI_VERSION -R the-database/animejanai-inference -p aji-trtrtx-backend-windows-x64.zip
@@ -217,7 +217,7 @@ jobs:
           mkdir -p stage aji
           gh release download "$AJI_VERSION" -R the-database/animejanai-inference -p aji-linux-x64.tar.zst
           tar --zstd -xf aji-linux-x64.tar.zst -C aji
-          cp aji/libaji.so aji/libaji_trt.so stage/
+          cp aji/libaji.so aji/libaji_trt.so aji/libaji_cuda.so stage/
           cp target/release/mangajanai stage/
           strip stage/mangajanai
           tar --zstd -C stage -cf mangajanai-linux-x64.tar.zst .

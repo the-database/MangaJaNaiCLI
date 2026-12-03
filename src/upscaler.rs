@@ -317,8 +317,9 @@ impl CudaRuntime {
 
 /// Whether the TensorRT runtime libaji's TensorRT backend loads is installed for libaji in
 /// `aji_dir`: [`NVINFER_LIB`] in the pack folder `aji-runtime.json` names for it, else beside
-/// libaji, else where the system loader finds it (a system TensorRT of that major; a `trtexec`
-/// alone, or another major's TensorRT, doesn't count).
+/// libaji, else where the system loader finds it as libaji would ([`system_nvinfer`]: a system
+/// TensorRT of that major; a `trtexec` alone, another major's TensorRT, or on Windows one only on
+/// `PATH`, doesn't count).
 pub fn trt_installed(aji_dir: &Path) -> bool {
     let json = crate::store::runtime_json(aji_dir, std::env::var_os("AJI_RUNTIME_JSON"));
     trt_installed_in(aji_dir, &json, system_nvinfer)
@@ -330,10 +331,24 @@ fn trt_installed_in(aji_dir: &Path, json: &Path, system: impl FnOnce() -> bool) 
     dir.join(NVINFER_LIB).is_file() || system()
 }
 
-/// Whether the system loader finds [`NVINFER_LIB`] (loaded and unloaded again).
+/// Whether the system loader finds [`NVINFER_LIB`] where libaji's TensorRT backend would (loaded
+/// and unloaded again). On Windows libaji loads `aji_trt.dll` with
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`, so its TensorRT comes
+/// from beside it (checked before this), the program's folder, System32 or a folder added with
+/// `AddDllDirectory`, never from `PATH`: this searches the same default folders, so a TensorRT on
+/// `PATH` doesn't count. On Linux, `dlopen`'s own search is libaji's.
 fn system_nvinfer() -> bool {
-    // SAFETY: NVIDIA's library; its initializers only set up its own state.
-    unsafe { libloading::Library::new(NVINFER_LIB) }.is_ok()
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS};
+        // SAFETY: NVIDIA's library; its initializers only set up its own state.
+        unsafe { Library::load_with_flags(NVINFER_LIB, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: as above.
+        unsafe { libloading::Library::new(NVINFER_LIB) }.is_ok()
+    }
 }
 
 /// Whether libaji's built-in CUDA kernels are beside it (`aji_cuda.dll` / `libaji_cuda.so`).

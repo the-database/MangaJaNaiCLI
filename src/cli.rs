@@ -26,9 +26,11 @@ Usage:
   {prog} setup [--no-models] [--check]  download what this PC needs to upscale (the GPU runtime and
                                         the models), next to the program; run it again to update
                                         (--progress lines: also report on stdout for programs)
-                                        --no-tensorrt: leave TensorRT out from now on (and remove
-                                        it): RTX 30 series and newer then run only the models the
-                                        built-in CUDA kernels can; --tensorrt: add it again
+                                        TensorRT is optional on RTX 30 series and newer, and left
+                                        out unless it's installed: the built-in CUDA kernels run
+                                        the default models, it's only needed for custom models
+                                        they can't run. --tensorrt: add it from now on;
+                                        --no-tensorrt: leave it out from now on (and remove it)
                                         --store --app-id ID --app-path EXE: an app's install,
                                         sharing TensorRT and the models with other apps through
                                         the per-user pack store; --remove: drop it from the store
@@ -881,7 +883,7 @@ fn ensure_runtime(aji_dir: &Path) -> Result<bool, String> {
         return Ok(true);
     }
     eprintln!("No GPU runtime found next to mangajanai ({}).", aji_dir.display());
-    eprintln!("`mangajanai setup` downloads what this PC needs, once: the TensorRT or DirectML runtime and the models.");
+    eprintln!("`mangajanai setup` downloads what this PC needs, once: its GPU runtime and the models.");
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Ok(false);
